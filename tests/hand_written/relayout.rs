@@ -609,3 +609,53 @@ fn a_percentage_height_is_not_reused_after_its_containing_block_loses_its_height
     assert_eq!(fresh[1].size.height, 19.0);
     assert_eq!(incremental, fresh);
 }
+
+/// ```html
+/// <div style="display: flex; flex-direction: column; width: 100px">
+///   <div style="height: 10px"></div>
+///   <div style="display: grid; grid-template-rows: 80px 1fr; min-height: 50%">
+///     <div></div>
+///     <div></div>
+///   </div>
+/// </div>
+/// ```
+///
+/// The first box then grows to 100px. The grid is laid out at the same known height both times, but its
+/// minimum height resolves against the height of the column, which grew: it is laid out again, and its
+/// second row takes the room the minimum gives it.
+#[test]
+#[cfg(all(feature = "block_layout", feature = "flexbox", feature = "grid"))]
+fn a_box_whose_minimum_height_is_a_share_of_its_parent_is_laid_out_again_when_the_parent_grows() {
+    let grower = |height| Style { size: Size { width: auto(), height: length(height) }, ..Default::default() };
+
+    let (relaid, fresh) = relayout_and_fresh(grower(10.0), grower(100.0), |tree, grower_style| {
+        let grower = tree.new_leaf(grower_style).unwrap();
+        let first_row = tree.new_leaf(Style::default()).unwrap();
+        let second_row = tree.new_leaf(Style::default()).unwrap();
+        let grid = tree
+            .new_with_children(
+                Style {
+                    display: Display::Grid,
+                    grid_template_rows: vec![length(80.0), fr(1.0)],
+                    min_size: Size { width: auto(), height: percent(0.5) },
+                    ..Default::default()
+                },
+                &[first_row, second_row],
+            )
+            .unwrap();
+        let root = tree
+            .new_with_children(
+                Style {
+                    flex_direction: FlexDirection::Column,
+                    size: Size { width: length(100.0), height: auto() },
+                    ..Default::default()
+                },
+                &[grower, grid],
+            )
+            .unwrap();
+        vec![grower, grid, first_row, second_row, root]
+    });
+
+    assert_eq!(fresh[3].size.height, 10.0, "the second row takes what the minimum adds to the first");
+    assert_eq!(relaid, fresh);
+}

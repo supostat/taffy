@@ -10,6 +10,7 @@ use crate::tree::{
     OofPositioningArea,
 };
 use crate::tree::{Baselines, CollapsibleMarginSet, Layout, LayoutInput, LayoutOutput, RunMode, SizingMode};
+use crate::util::buffer_pool::{pooled_buffers, Scratch};
 use crate::util::debug::debug_log;
 use crate::util::sys::f32_max;
 use crate::util::sys::Vec;
@@ -591,7 +592,8 @@ fn compute_inner(
     drop(style);
 
     // 1. Generate items
-    let mut items = generate_item_list(tree, node_id, container_content_box_size);
+    let mut items = Scratch::<Vec<BlockItem>>::take();
+    generate_item_list(tree, node_id, container_content_box_size, &mut items);
 
     // 2. Compute container width
     let container_outer_width = known_dimensions.width.unwrap_or_else(|| {
@@ -871,14 +873,18 @@ fn compute_inner(
     output
 }
 
-/// Create a `Vec` of `BlockItem` structs where each item in the `Vec` represents a child of the current node
+pooled_buffers!(Vec<BlockItem>);
+
+/// Fill `items` with a `BlockItem` for every child of the current node that generates a box
 #[inline]
 fn generate_item_list(
     tree: &impl LayoutBlockContainer,
     node: NodeId,
     node_inner_size: Size<Option<f32>>,
-) -> Vec<BlockItem> {
-    tree.child_ids(node)
+    items: &mut Vec<BlockItem>,
+) {
+    let generated = tree
+        .child_ids(node)
         .map(|child_node_id| (child_node_id, tree.get_block_child_style(child_node_id)))
         .filter(|(_, style)| style.box_generation_mode() != BoxGenerationMode::None)
         .enumerate()
@@ -963,8 +969,8 @@ fn generate_item_list(
                 final_layout: None,
                 oof_candidates: OofCandidates::new(),
             }
-        })
-        .collect()
+        });
+    items.extend(generated);
 }
 
 /// Resolve the `stretch` sizing keyword for an item's height style. In the block axis the

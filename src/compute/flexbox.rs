@@ -14,6 +14,7 @@ use crate::tree::{
     OofPositioningArea,
 };
 use crate::tree::{Baselines, Layout, LayoutInput, LayoutOutput, OofCandidate, OofCandidates, RunMode, SizingMode};
+use crate::util::buffer_pool::{self, pooled_buffers, Scratch};
 use crate::util::debug::debug_log;
 use crate::util::sys::{f32_max, f32_min, new_vec_with_capacity, Vec};
 use crate::util::MaybeMath;
@@ -160,6 +161,48 @@ struct FlexLine<'a> {
     cross_size: f32,
     /// The relative offset of the cross-axis
     offset_cross: f32,
+}
+
+pooled_buffers!(Vec<FlexItem>, Vec<FlexLine<'static>>);
+
+/// The flex lines of one run of the algorithm, in a buffer from the pool of the thread. The pool
+/// keeps buffers of lines that borrow nothing, and this one goes back as such when it is dropped.
+struct FlexLines<'a>(Vec<FlexLine<'a>>);
+
+impl FlexLines<'_> {
+    /// An empty buffer of lines from the pool of the current thread.
+    fn take() -> Self {
+        Self(buffer_pool::take::<Vec<FlexLine<'static>>>())
+    }
+}
+
+impl<'a> core::ops::Deref for FlexLines<'a> {
+    type Target = Vec<FlexLine<'a>>;
+
+    fn deref(&self) -> &Vec<FlexLine<'a>> {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for FlexLines<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for FlexLines<'_> {
+    fn drop(&mut self) {
+        let mut lines = core::mem::ManuallyDrop::new(core::mem::take(&mut self.0));
+        lines.clear();
+        // SAFETY:
+        //   - The vector holds no lines, so no borrow of items is carried over to the new type.
+        //   - `FlexLine<'_>` and `FlexLine<'static>` differ only in a lifetime, so they have the same
+        //     size and alignment, and the allocation of `capacity` lines fits the new type as it is.
+        //   - `ManuallyDrop` keeps the old vector from freeing the allocation the new one now owns.
+        #[allow(unsafe_code)]
+        let lines = unsafe { Vec::from_raw_parts(lines.as_mut_ptr().cast::<FlexLine<'static>>(), 0, lines.capacity()) };
+        buffer_pool::give_back(lines);
+    }
 }
 
 /// Values that can be cached during the flexbox algorithm
@@ -372,7 +415,8 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
 
     // 1. Generate anonymous flex items as described in §4 Flex Items.
     debug_log!("generate_anonymous_flex_items");
-    let mut flex_items = generate_anonymous_flex_items(tree, node, &constants);
+    let mut flex_items = Scratch::<Vec<FlexItem>>::take();
+    generate_anonymous_flex_items(tree, node, &constants, &mut flex_items);
 
     // 9.2. Line Length Determination
 
@@ -400,14 +444,15 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
 
     // 5. Collect flex items into flex lines.
     debug_log!("collect_flex_lines");
+    let mut flex_lines = FlexLines::take();
     #[cfg(feature = "flexbox_balance")]
-    let mut flex_lines = if constants.is_balance {
-        collect_balanced_flex_lines(&constants, available_space, &mut flex_items)
+    if constants.is_balance {
+        collect_balanced_flex_lines(&constants, available_space, &mut flex_items, &mut flex_lines);
     } else {
-        collect_flex_lines(&constants, available_space, &mut flex_items)
-    };
+        collect_flex_lines(&constants, available_space, &mut flex_items, &mut flex_lines);
+    }
     #[cfg(not(feature = "flexbox_balance"))]
-    let mut flex_lines = collect_flex_lines(&constants, available_space, &mut flex_items);
+    collect_flex_lines(&constants, available_space, &mut flex_items, &mut flex_lines);
 
     // If container size is undefined, determine the container's main size
     // and then re-resolve gaps based on newly determined size
@@ -445,7 +490,7 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
 
     // 6. Resolve the flexible lengths of all the flex items to find their used main size.
     debug_log!("resolve_flexible_lengths");
-    for line in &mut flex_lines {
+    for line in flex_lines.iter_mut() {
         resolve_flexible_lengths(line, &constants);
     }
 
@@ -453,7 +498,7 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
 
     // 7. Determine the hypothetical cross size of each item.
     debug_log!("determine_hypothetical_cross_size");
-    for line in &mut flex_lines {
+    for line in flex_lines.iter_mut() {
         determine_hypothetical_cross_size(tree, line, &constants, known_dimensions, available_space);
     }
 
@@ -778,7 +823,8 @@ fn generate_anonymous_flex_items(
     tree: &impl LayoutFlexboxContainer,
     node: NodeId,
     constants: &AlgoConstants,
-) -> Vec<FlexItem> {
+    flex_items: &mut Vec<FlexItem>,
+) {
     // Percentage sizes of items resolve against the container's inner size, but only if that size
     // is definite. A known main size which is derived from the container's own content is treated
     // as indefinite here.
@@ -788,9 +834,6 @@ fn generate_anonymous_flex_items(
         constants.node_inner_size.with_main(constants.dir, None)
     };
 
-    // Allocate once, for the child count, when the first item is generated (some children may not generate one)
-    let child_count = tree.child_count(node);
-    let mut flex_items = Vec::new();
     tree.child_ids(node)
         .enumerate()
         .map(|(index, child)| (index, child, tree.get_flexbox_child_style(child)))
@@ -870,13 +913,7 @@ fn generate_anonymous_flex_items(
                 oof_candidates: OofCandidates::NONE,
             }
         })
-        .for_each(|item| {
-            if flex_items.capacity() == 0 {
-                flex_items = new_vec_with_capacity(child_count);
-            }
-            flex_items.push(item);
-        });
-    flex_items
+        .for_each(|item| flex_items.push(item));
 }
 
 /// Determine the available main and cross space for the flex items.
@@ -1233,14 +1270,13 @@ fn collect_flex_lines<'a>(
     constants: &AlgoConstants,
     available_space: Size<AvailableSpace>,
     flex_items: &'a mut Vec<FlexItem>,
-) -> Vec<FlexLine<'a>> {
+    lines: &mut Vec<FlexLine<'a>>,
+) {
     // Wrapping into multiple lines requires a definite main size. If the container's known main size
     // is derived from its own content (and is thus indefinite) then all items are collected into a
     // single flex line, matching how the container was sized under a min/max-content constraint.
     if !constants.is_wrap || !constants.known_main_size_is_definite {
-        let mut lines = new_vec_with_capacity(1);
         lines.push(FlexLine { items: flex_items.as_mut_slice(), cross_size: 0.0, offset_cross: 0.0 });
-        lines
     } else {
         let main_axis_available_space = match constants.max_size.main(constants.dir) {
             Some(max_size) => AvailableSpace::Definite({
@@ -1266,24 +1302,19 @@ fn collect_flex_lines<'a>(
             // If we're sizing under a max-content constraint then the flex items will never wrap
             // (at least for now - future extensions to the CSS spec may add provisions for forced wrap points)
             AvailableSpace::MaxContent => {
-                let mut lines = new_vec_with_capacity(1);
                 lines.push(FlexLine { items: flex_items.as_mut_slice(), cross_size: 0.0, offset_cross: 0.0 });
-                lines
             }
             // If flex-wrap is Wrap and we're sizing under a min-content constraint, then we take every possible wrapping opportunity
             // and place each item in it's own line
             AvailableSpace::MinContent => {
-                let mut lines = new_vec_with_capacity(flex_items.len());
                 let mut items = &mut flex_items[..];
                 while !items.is_empty() {
                     let (line_items, rest) = items.split_at_mut(1);
                     lines.push(FlexLine { items: line_items, cross_size: 0.0, offset_cross: 0.0 });
                     items = rest;
                 }
-                lines
             }
             AvailableSpace::Definite(main_axis_available_space) => {
-                let mut lines = new_vec_with_capacity(1);
                 let mut flex_items = &mut flex_items[..];
                 let main_axis_gap = constants.gap.main(constants.dir);
 
@@ -1308,7 +1339,6 @@ fn collect_flex_lines<'a>(
                     lines.push(FlexLine { items, cross_size: 0.0, offset_cross: 0.0 });
                     flex_items = rest;
                 }
-                lines
             }
         }
     }
@@ -1323,9 +1353,10 @@ fn collect_balanced_flex_lines<'a>(
     constants: &AlgoConstants,
     available_space: Size<AvailableSpace>,
     flex_items: &'a mut [FlexItem],
-) -> Vec<FlexLine<'a>> {
+    lines: &mut Vec<FlexLine<'a>>,
+) {
     if flex_items.is_empty() {
-        return new_vec_with_capacity(0);
+        return;
     }
 
     // If the container's known main size is derived from its own content (and is thus indefinite)
@@ -1359,14 +1390,13 @@ fn collect_balanced_flex_lines<'a>(
     // opportunity and place each item in its own line, the same as greedy wrapping (the
     // min-content main size of a multi-line container is the size of its largest item)
     if main_axis_available_space == AvailableSpace::MinContent {
-        let mut lines = new_vec_with_capacity(flex_items.len());
         let mut items = &mut flex_items[..];
         while !items.is_empty() {
             let (line_items, rest) = items.split_at_mut(1);
             lines.push(FlexLine { items: line_items, cross_size: 0.0, offset_cross: 0.0 });
             items = rest;
         }
-        return lines;
+        return;
     }
 
     let line_break_size = main_axis_available_space.into_option().unwrap_or(f32::INFINITY);
@@ -1378,7 +1408,6 @@ fn collect_balanced_flex_lines<'a>(
         min_line_count,
     );
 
-    let mut lines = new_vec_with_capacity(item_counts.len());
     let mut items = &mut flex_items[..];
     for count in item_counts {
         let (line_items, rest) = items.split_at_mut(count);
@@ -1386,7 +1415,6 @@ fn collect_balanced_flex_lines<'a>(
         items = rest;
     }
     debug_assert!(items.is_empty());
-    lines
 }
 
 /// Compute whether each of an item's known dimensions should be treated as definite when performing

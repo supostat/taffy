@@ -351,11 +351,31 @@ pub struct OofCandidate {
 
 /// A list of [`OofCandidate`]s.
 ///
-/// This is a lazily-allocated heap vector (an empty list performs no allocation).
-#[derive(Debug, Clone, PartialEq, Default)]
+/// An empty list holds no storage. A list that holds candidates keeps them in storage taken from a pool
+/// of the thread, which goes back to the pool when the list is emptied or dropped, so that lists made
+/// again and again while a tree is laid out again and again allocate nothing.
+#[derive(Debug, PartialEq, Default)]
 pub struct OofCandidates {
-    /// Backing storage for the candidates
+    /// Backing storage for the candidates: `Some` only while the list holds any
     inner: Option<crate::util::sys::Box<crate::util::sys::Vec<OofCandidate>>>,
+}
+
+crate::util::buffer_pool::pooled_buffers!(crate::util::sys::Box<crate::util::sys::Vec<OofCandidate>>);
+
+impl Clone for OofCandidates {
+    fn clone(&self) -> Self {
+        let mut copy = Self::NONE;
+        if let Some(candidates) = &self.inner {
+            copy.inner.get_or_insert_with(crate::util::buffer_pool::take).extend_from_slice(candidates);
+        }
+        copy
+    }
+}
+
+impl Drop for OofCandidates {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 impl OofCandidates {
@@ -388,7 +408,7 @@ impl OofCandidates {
     /// Append a candidate to the list
     #[inline]
     pub fn push(&mut self, candidate: OofCandidate) {
-        self.inner.get_or_insert_with(Default::default).push(candidate);
+        self.inner.get_or_insert_with(crate::util::buffer_pool::take).push(candidate);
     }
 
     /// Move all candidates from `other` into `self`, leaving `other` empty
@@ -399,7 +419,10 @@ impl OofCandidates {
         }
         match &mut self.inner {
             None => self.inner = other.inner.take(),
-            Some(vec) => vec.append(other.inner.as_mut().unwrap()),
+            Some(vec) => {
+                vec.append(other.inner.as_mut().unwrap());
+                other.clear();
+            }
         }
     }
 
@@ -412,7 +435,9 @@ impl OofCandidates {
     /// Remove all candidates from the list
     #[inline]
     pub fn clear(&mut self) {
-        self.inner = None;
+        if let Some(storage) = self.inner.take() {
+            crate::util::buffer_pool::give_back(storage);
+        }
     }
 
     /// Iterate over the candidates

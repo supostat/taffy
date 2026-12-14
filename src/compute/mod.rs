@@ -53,11 +53,12 @@ pub use self::grid::compute_grid_layout;
 pub use self::float::{BfcSlot, ContentSlot, FloatContext, FloatIntrinsicWidthCalculator};
 
 use crate::geometry::{Line, Point, Size};
-use crate::style::{AvailableSpace, ContainingBlockClaims, CoreStyle, Overflow, Position};
+use crate::style::{AvailableSpace, CompactLength, ContainingBlockClaims, CoreStyle, Overflow, Position};
 use crate::tree::{
     AxisStaticAlign, AxisStaticEdge, AxisStaticPosition, Layout, LayoutInput, LayoutOutput, LayoutPartialTree,
     LayoutPartialTreeExt, NodeId, OofCandidate, OofCandidates, RequestedAxis, RoundTree, RunMode, SizingMode,
 };
+use crate::util::buffer_pool::Scratch;
 use crate::util::debug::{debug_log, debug_log_node, debug_pop_node, debug_push_node};
 use crate::util::sys::{round, Vec};
 use crate::util::ResolveOrZero;
@@ -160,7 +161,7 @@ pub fn compute_root_layout(
         let area_size = Size { width: area_width, height: area_height };
         let area_offset = Point { x: area_x, y: area_y };
 
-        let mut hoisted: Vec<NodeId> = Vec::new();
+        let mut hoisted = Scratch::<Vec<NodeId>>::take();
         let mut unclaimed = OofCandidates::new();
         oof::perform_oof_layout(
             tree,
@@ -326,8 +327,10 @@ fn compute_in_flow_root_layout(
 /// Attempts to find a cached layout for the specified node and layout inputs.
 ///
 /// Uses the provided closure to compute the layout (and then stores the result in the cache) if no cached layout is found.
+/// The height of the parent does not take part in the match when it cannot change the node's layout: see
+/// [`cache_key_inputs`].
 #[inline(always)]
-pub fn compute_cached_layout<Tree: CacheTree + ?Sized, ComputeFunction>(
+pub fn compute_cached_layout<Tree: CacheTree + LayoutPartialTree + ?Sized, ComputeFunction>(
     tree: &mut Tree,
     node: NodeId,
     inputs: LayoutInput,
@@ -339,7 +342,8 @@ where
     debug_push_node!(node);
 
     // First we check if we have a cached result for the given input
-    let cache_entry = tree.cache_get(node, &inputs);
+    let cache_inputs = cache_key_inputs(tree, node, inputs);
+    let cache_entry = tree.cache_get(node, &cache_inputs);
     if let Some(cached_size_and_baselines) = cache_entry {
         debug_log_node!(inputs);
         debug_log!("RESULT (CACHED)", dbg:cached_size_and_baselines.size);
@@ -352,12 +356,35 @@ where
     let computed_size_and_baselines = compute_uncached(tree, node, inputs);
 
     // Cache result
-    tree.cache_store(node, &inputs, computed_size_and_baselines.clone());
+    tree.cache_store(node, &cache_inputs, computed_size_and_baselines.clone());
 
     debug_log!("RESULT", dbg:computed_size_and_baselines.size);
     debug_pop_node!();
 
     computed_size_and_baselines
+}
+
+/// The inputs that key the cache entries of `node`: `inputs` without the height of the parent when it
+/// cannot change the node's layout.
+///
+/// A node whose height is known lays out within that height. The height of its parent reaches its layout
+/// only through the node's own height, minimum height and maximum height, which may resolve against it.
+/// When each of them is `auto` or a length, the node keeps its cached layout while its parent grows or
+/// shrinks around a sibling, as a column does around a paragraph whose text grows.
+fn cache_key_inputs<Tree: LayoutPartialTree + ?Sized>(tree: &Tree, node: NodeId, inputs: LayoutInput) -> LayoutInput {
+    if inputs.known_dimensions.height.is_none() {
+        return inputs;
+    }
+    let style = tree.get_core_container_style(node);
+    let heights: [CompactLength; 3] =
+        [style.size().height.into_raw(), style.min_size().height.into_raw(), style.max_size().height.into_raw()];
+    drop(style);
+    let height_is_independent_of_parent =
+        heights.into_iter().all(|height| matches!(height.tag(), CompactLength::AUTO_TAG | CompactLength::LENGTH_TAG));
+    if !height_is_independent_of_parent {
+        return inputs;
+    }
+    LayoutInput { parent_size: Size { height: None, ..inputs.parent_size }, ..inputs }
 }
 
 /// Rounds the calculated layout to exact pixel values

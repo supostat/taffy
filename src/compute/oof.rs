@@ -15,6 +15,7 @@ use crate::tree::{
     AxisStaticPosition, Layout, LayoutContainingBlock, LayoutInput, LayoutOutput, LayoutPartialTreeExt, NodeId,
     OofCandidate, OofCandidates, OofPositioningArea, RequestedAxis, RunMode, SizingMode,
 };
+use crate::util::buffer_pool::{pooled_buffers, Scratch};
 use crate::util::sys::{f32_max, Vec};
 use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 use crate::{AxisStaticEdge, BoxSizing, Direction};
@@ -22,6 +23,8 @@ use crate::{AxisStaticEdge, BoxSizing, Direction};
 #[cfg(feature = "content_size")]
 use super::common::scrollable_overflow::compute_scrollable_overflow_contribution;
 use super::common::sizing_keyword::resolve_absolute_sizing_keywords;
+
+pooled_buffers!(Vec<OofCandidate>, Vec<NodeId>);
 
 /// Resolve the final static offset of an out-of-flow box from its static position, given the
 /// box's final size and resolved margins.
@@ -358,15 +361,18 @@ pub fn compute_oof_layout(tree: &mut impl LayoutContainingBlock, node_id: NodeId
     drop(style);
 
     let candidates = output.oof_candidates.take();
-    let result = compute_oof_layout_for_area(tree, node_id, candidates.as_slice(), area, direction, claims);
+    let mut hoisted = Scratch::<Vec<NodeId>>::take();
+    #[cfg_attr(not(feature = "content_size"), allow(unused_variables))]
+    let (unclaimed, scrollable_overflow_rect) =
+        lay_out_candidates_for_area(tree, node_id, candidates.as_slice(), area, direction, claims, &mut hoisted);
     // Always record the hoisted child list (even when empty) so that lists recorded by previous
     // layout runs do not persist
     tree.clear_hoisted_children(node_id);
-    tree.add_hoisted_children(node_id, &result.hoisted);
-    output.oof_candidates = result.unclaimed;
+    tree.add_hoisted_children(node_id, &hoisted);
+    output.oof_candidates = unclaimed;
     #[cfg(feature = "content_size")]
     {
-        output.scrollable_overflow_rect = output.scrollable_overflow_rect.union(result.scrollable_overflow_rect);
+        output.scrollable_overflow_rect = output.scrollable_overflow_rect.union(scrollable_overflow_rect);
     }
 }
 
@@ -398,9 +404,24 @@ pub fn compute_oof_layout_for_area(
     direction: Direction,
     claims: ContainingBlockClaims,
 ) -> OofLayoutResult {
-    let overflow = tree.get_core_container_style(geometry_owner).overflow();
-
     let mut hoisted = Vec::new();
+    let (unclaimed, scrollable_overflow_rect) =
+        lay_out_candidates_for_area(tree, geometry_owner, candidates, area, direction, claims, &mut hoisted);
+    OofLayoutResult { hoisted, unclaimed, scrollable_overflow_rect }
+}
+
+/// Lay out out-of-flow candidates against an explicit positioning area, appending the claimed ones
+/// to `hoisted`. Returns the unclaimed candidates and the scrollable overflow of the claimed ones.
+fn lay_out_candidates_for_area(
+    tree: &mut impl LayoutContainingBlock,
+    geometry_owner: NodeId,
+    candidates: &[OofCandidate],
+    area: OofPositioningArea,
+    direction: Direction,
+    claims: ContainingBlockClaims,
+    hoisted: &mut Vec<NodeId>,
+) -> (OofCandidates, Rect<f32>) {
+    let overflow = tree.get_core_container_style(geometry_owner).overflow();
     let mut unclaimed = OofCandidates::new();
     let scrollable_overflow_rect = perform_oof_layout(
         tree,
@@ -411,11 +432,10 @@ pub fn compute_oof_layout_for_area(
         direction,
         claims,
         overflow,
-        &mut hoisted,
+        hoisted,
         &mut unclaimed,
     );
-
-    OofLayoutResult { hoisted, unclaimed, scrollable_overflow_rect }
+    (unclaimed, scrollable_overflow_rect)
 }
 
 /// The result of laying out a single out-of-flow box with [`layout_oof_box`].
@@ -762,7 +782,7 @@ pub(crate) fn perform_oof_layout(
     // Split the candidate list into an initial work list of claimed candidates and the unclaimed
     // remainder. Further claimed candidates surfaced while laying out a claimed box are appended
     // to the work list (Blink-style re-sweep).
-    let mut worklist: Vec<OofCandidate> = Vec::new();
+    let mut worklist = Scratch::<Vec<OofCandidate>>::take();
     for candidate in candidates {
         if claims.for_position(candidate.position) {
             worklist.push(*candidate);
